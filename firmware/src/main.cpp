@@ -21,6 +21,7 @@ constexpr int SCREEN_W = 320;
 constexpr int SCREEN_H = 240;
 constexpr int TILE_W = 160;
 constexpr int TILE_H = 120;
+constexpr size_t MAX_SUBSCRIPTIONS = 3;
 constexpr size_t MAX_QUOTA_WINDOWS = 3;
 constexpr size_t MAX_HTTP_BYTES = 3072;
 constexpr size_t MAX_JSON_BYTES = 2048;
@@ -131,14 +132,17 @@ struct QuotaWindow {
 };
 
 struct Quota {
+  char source[9]{};
   QuotaWindow windows[MAX_QUOTA_WINDOWS]{};
   uint8_t count{};
+  uint32_t updated{};
 };
 
 CydDisplay lcd;
 Tile tiles[4];
-Quota quotas[2];
+Quota quotas[MAX_SUBSCRIPTIONS];
 size_t tileCount = 0;
+size_t quotaCount = 0;
 int detailTile = -1;
 bool wifiOnline = false;
 bool servicesOnline = false;
@@ -181,7 +185,23 @@ bool isSource(const char* source) {
   return std::strcmp(source, "codex") == 0 || std::strcmp(source, "claude") == 0;
 }
 
-int sourceIndex(const char* source) { return std::strcmp(source, "claude") == 0 ? 1 : 0; }
+int findQuotaIndex(const char* source) {
+  for (size_t index = 0; index < quotaCount; ++index) {
+    if (std::strcmp(quotas[index].source, source) == 0) return static_cast<int>(index);
+  }
+  return -1;
+}
+
+const Quota* findQuota(const char* source) {
+  int index = findQuotaIndex(source);
+  return index < 0 ? nullptr : &quotas[index];
+}
+
+const char* subscriptionName(const char* source) {
+  if (std::strcmp(source, "codex") == 0) return "CHATGPT";
+  if (std::strcmp(source, "claude") == 0) return "CLAUDE";
+  return source;
+}
 
 bool isState(const char* state) {
   static const char* states[] = {"idle", "working", "attention", "done", "error", "offline"};
@@ -206,13 +226,15 @@ String clipped(const char* value, size_t length) {
   return text;
 }
 
-String ageText(const Tile& tile) {
-  uint32_t seconds = (millis() - tile.updated) / 1000;
+String ageText(uint32_t updated) {
+  uint32_t seconds = (millis() - updated) / 1000;
   if (seconds < 60) return String(seconds) + "s";
   if (seconds < 3600) return String(seconds / 60) + "m";
   if (seconds < 86400) return String(seconds / 3600) + "h";
   return String(seconds / 86400) + "d";
 }
+
+String ageText(const Tile& tile) { return ageText(tile.updated); }
 
 String windowLabel(uint16_t minutes) {
   if (!minutes) return "?";
@@ -222,15 +244,18 @@ String windowLabel(uint16_t minutes) {
   return String(minutes) + "m";
 }
 
-TileRect tileRect(int index) {
-  if (tileCount <= 1) return {0, 0, SCREEN_W, SCREEN_H};
-  if (tileCount == 2) return {index * TILE_W, 0, TILE_W, SCREEN_H};
-  if (tileCount == 3) {
-    if (index == 0) return {0, 0, SCREEN_W, TILE_H};
-    return {(index - 1) * TILE_W, TILE_H, TILE_W, TILE_H};
+TileRect adaptiveRect(size_t count, int index, int top, int height) {
+  int halfHeight = height / 2;
+  if (count <= 1) return {0, top, SCREEN_W, height};
+  if (count == 2) return {index * TILE_W, top, TILE_W, height};
+  if (count == 3) {
+    if (index == 0) return {0, top, SCREEN_W, halfHeight};
+    return {(index - 1) * TILE_W, top + halfHeight, TILE_W, height - halfHeight};
   }
-  return {(index % 2) * TILE_W, (index / 2) * TILE_H, TILE_W, TILE_H};
+  return {(index % 2) * TILE_W, top + (index / 2) * halfHeight, TILE_W, halfHeight};
 }
+
+TileRect tileRect(int index) { return adaptiveRect(tileCount, index, 0, SCREEN_H); }
 
 uint16_t quotaColor(uint8_t used) {
   if (used >= 85) return lcd.color565(240, 55, 45);
@@ -238,16 +263,15 @@ uint16_t quotaColor(uint8_t used) {
   return lcd.color565(50, 220, 130);
 }
 
-void drawQuotaBars(const TileRect& area, const char* source, uint16_t background, int bottom) {
-  const Quota& quota = quotas[sourceIndex(source)];
-  if (!quota.count) return;
+void drawQuotaBars(const TileRect& area, const Quota* quota, uint16_t background, int bottom) {
+  if (!quota || !quota->count) return;
   const int rowHeight = 10;
-  const int start = bottom - quota.count * rowHeight;
+  const int start = bottom - quota->count * rowHeight;
   const int trackX = area.x + 31;
   const int trackW = area.w - 67;
   lcd.setTextSize(1);
-  for (uint8_t index = 0; index < quota.count; ++index) {
-    const QuotaWindow& window = quota.windows[index];
+  for (uint8_t index = 0; index < quota->count; ++index) {
+    const QuotaWindow& window = quota->windows[index];
     int y = start + index * rowHeight;
     String label = *window.label ? window.label : windowLabel(window.minutes);
     lcd.setTextColor(TFT_WHITE, background);
@@ -313,10 +337,11 @@ void drawTile(int index) {
   lcd.setTextDatum(TL_DATUM);
   lcd.setTextSize(large ? 3 : 2);
   lcd.drawString(clipped(tile.project, area.w > TILE_W ? 18 : 12), area.x + 7, area.y + 22);
-  uint8_t quotaCount = quotas[sourceIndex(tile.source)].count;
-  drawFace(area.x + area.w / 2, area.y + (tall ? 105 : quotaCount >= 3 ? 56 : 61),
-           tall ? (large ? 34 : 27) : quotaCount >= 3 ? 12 : 14, tile);
-  drawQuotaBars(area, tile.source, background, area.y + area.h - 21);
+  const Quota* quota = findQuota(tile.source);
+  uint8_t windowCount = quota ? quota->count : 0;
+  drawFace(area.x + area.w / 2, area.y + (tall ? 105 : windowCount >= 3 ? 56 : 61),
+           tall ? (large ? 34 : 27) : windowCount >= 3 ? 12 : 14, tile);
+  drawQuotaBars(area, quota, background, area.y + area.h - 21);
   lcd.setTextSize(1);
   lcd.setTextDatum(BL_DATUM);
   String state = tile.state;
@@ -340,15 +365,58 @@ void drawNetworkBanner() {
 void drawEmptyWakeScreen() {
   lcd.fillScreen(TFT_BLACK);
   lcd.setTextColor(TFT_WHITE, TFT_BLACK);
-  lcd.setTextDatum(MC_DATUM);
-  lcd.setTextSize(3);
-  lcd.drawString("SessionSprites", SCREEN_W / 2, 84);
+  lcd.setTextDatum(TC_DATUM);
   lcd.setTextSize(2);
-  lcd.drawString("NO ACTIVE SESSIONS", SCREEN_W / 2, 125);
+  lcd.drawString("NO ACTIVE SESSIONS", SCREEN_W / 2, 3);
   lcd.setTextSize(1);
   String network = wifiOnline ? String(DEVICE_HOSTNAME) + ".local  " + WiFi.localIP().toString()
                               : "WI-FI OFFLINE";
-  lcd.drawString(network, SCREEN_W / 2, 158);
+  lcd.drawString(network, SCREEN_W / 2, 22);
+
+  if (!quotaCount) {
+    lcd.setTextDatum(MC_DATUM);
+    lcd.setTextSize(2);
+    lcd.drawString("NO USAGE DATA YET", SCREEN_W / 2, 128);
+    return;
+  }
+
+  for (size_t index = 0; index < quotaCount; ++index) {
+    const Quota& quota = quotas[index];
+    TileRect area = adaptiveRect(quotaCount, static_cast<int>(index), 34, SCREEN_H - 34);
+    uint16_t background = std::strcmp(quota.source, "claude") == 0 ? lcd.color565(72, 42, 28)
+                                                                   : lcd.color565(20, 52, 68);
+    lcd.fillRect(area.x, area.y, area.w, area.h, background);
+    lcd.drawRect(area.x, area.y, area.w, area.h, TFT_DARKGREY);
+    bool tall = area.h > 150;
+    lcd.setTextColor(TFT_WHITE, background);
+    lcd.setTextDatum(TL_DATUM);
+    lcd.setTextSize(tall ? 2 : 1);
+    lcd.drawString(subscriptionName(quota.source), area.x + 7, area.y + 6);
+    lcd.setTextSize(1);
+    lcd.drawString(String("updated ") + ageText(quota.updated) + " ago", area.x + 7,
+                   area.y + (tall ? 27 : 18));
+
+    int headerHeight = tall ? 43 : 31;
+    int rowHeight = (area.h - headerHeight - 5) / quota.count;
+    for (uint8_t windowIndex = 0; windowIndex < quota.count; ++windowIndex) {
+      const QuotaWindow& window = quota.windows[windowIndex];
+      int rowY = area.y + headerHeight + rowHeight * windowIndex;
+      bool roomy = rowHeight >= 34;
+      lcd.setTextSize(roomy ? 2 : 1);
+      lcd.setTextDatum(TL_DATUM);
+      String label = *window.label ? window.label : windowLabel(window.minutes);
+      lcd.drawString(label, area.x + 7, rowY);
+      lcd.setTextDatum(TR_DATUM);
+      lcd.drawString(String(window.used) + "%", area.x + area.w - 7, rowY);
+      int trackY = rowY + (roomy ? 20 : 11);
+      int trackHeight = roomy ? 10 : 6;
+      int trackWidth = area.w - 14;
+      lcd.fillRect(area.x + 7, trackY, trackWidth, trackHeight, lcd.color565(28, 32, 35));
+      lcd.fillRect(area.x + 7, trackY, trackWidth * window.used / 100, trackHeight,
+                   quotaColor(window.used));
+      lcd.drawRect(area.x + 7, trackY, trackWidth, trackHeight, TFT_LIGHTGREY);
+    }
+  }
 }
 
 void updateBacklight() {
@@ -385,7 +453,7 @@ void render() {
                        ? "hold to acknowledge - tap to return"
                        : "tap to return",
                    SCREEN_W / 2, 188);
-    drawQuotaBars({0, 0, SCREEN_W, SCREEN_H}, tile.source, background, SCREEN_H - 5);
+    drawQuotaBars({0, 0, SCREEN_W, SCREEN_H}, findQuota(tile.source), background, SCREEN_H - 5);
   } else {
     detailTile = -1;
     if (emptyWakeActive && !tileCount) {
@@ -475,7 +543,7 @@ void sendResponse(int code, const char* reason) {
   requestBuffer = "";
 }
 
-bool applyLimits(JsonVariantConst variant, int index, bool& changed, bool& supplied) {
+bool applyLimits(JsonVariantConst variant, const char* source, bool& changed, bool& supplied) {
   changed = false;
   supplied = false;
   if (variant.isNull()) return true;
@@ -484,6 +552,8 @@ bool applyLimits(JsonVariantConst variant, int index, bool& changed, bool& suppl
   if (limits.size() > MAX_QUOTA_WINDOWS) return false;
   supplied = true;
   Quota next{};
+  copyText(next.source, sizeof(next.source), source);
+  next.updated = millis();
   for (JsonObjectConst item : limits) {
     const char* label = item["label"] | "";
     JsonVariantConst usedValue = item["used"];
@@ -499,14 +569,26 @@ bool applyLimits(JsonVariantConst variant, int index, bool& changed, bool& suppl
     window.used = static_cast<uint8_t>(used);
     window.minutes = static_cast<uint16_t>(minutes);
   }
-  const Quota& current = quotas[index];
-  changed = current.count != next.count;
-  for (uint8_t window = 0; !changed && window < next.count; ++window) {
-    changed = std::strcmp(current.windows[window].label, next.windows[window].label) != 0 ||
-              current.windows[window].used != next.windows[window].used ||
-              current.windows[window].minutes != next.windows[window].minutes;
+  int existing = findQuotaIndex(source);
+  if (!next.count) {
+    if (existing < 0) return true;
+    for (size_t index = existing; index + 1 < quotaCount; ++index) quotas[index] = quotas[index + 1];
+    quotas[--quotaCount] = Quota{};
+    changed = true;
+    return true;
   }
-  quotas[index] = next;
+
+  changed = existing < 0 || quotas[existing].count != next.count;
+  for (uint8_t window = 0; !changed && window < next.count; ++window) {
+    changed = std::strcmp(quotas[existing].windows[window].label, next.windows[window].label) != 0 ||
+              quotas[existing].windows[window].used != next.windows[window].used ||
+              quotas[existing].windows[window].minutes != next.windows[window].minutes;
+  }
+  size_t keep = existing >= 0 ? static_cast<size_t>(existing)
+                              : quotaCount < MAX_SUBSCRIPTIONS ? quotaCount : MAX_SUBSCRIPTIONS - 1;
+  for (size_t index = keep; index > 0; --index) quotas[index] = quotas[index - 1];
+  quotas[0] = next;
+  if (existing < 0 && quotaCount < MAX_SUBSCRIPTIONS) ++quotaCount;
   return true;
 }
 
@@ -597,10 +679,10 @@ bool acceptEvent(const String& body) {
 
   bool quotaChanged = false;
   bool quotaSupplied = false;
-  if (!applyLimits(root["limits"], sourceIndex(source), quotaChanged, quotaSupplied)) return false;
+  if (!applyLimits(root["limits"], source, quotaChanged, quotaSupplied)) return false;
   if (!hasState) {
     if (!quotaSupplied) return false;
-    if (quotaChanged) render();
+    if (quotaChanged || (!tileCount && emptyWakeActive)) render();
     Serial.printf("%s limits updated\n", source);
     return true;
   }
@@ -833,7 +915,10 @@ void loadMockData() {
   setMockTile(1, "claude-d4e5", "claude", "web-client", "attention", 18);
   setMockTile(2, "thr-f6a7b8", "codex", "firmware", "done", 72);
   setMockTile(3, "claude-c9d0", "claude", "api-server", "error", 360);
+  quotaCount = 2;
+  copyText(quotas[0].source, sizeof(quotas[0].source), "codex");
   quotas[0].count = 3;
+  quotas[0].updated = millis() - 45000;
   copyText(quotas[0].windows[0].label, sizeof(quotas[0].windows[0].label), "5h");
   quotas[0].windows[0].used = 38;
   quotas[0].windows[0].minutes = 300;
@@ -843,7 +928,9 @@ void loadMockData() {
   copyText(quotas[0].windows[2].label, sizeof(quotas[0].windows[2].label), "1w");
   quotas[0].windows[2].used = 61;
   quotas[0].windows[2].minutes = 10080;
+  copyText(quotas[1].source, sizeof(quotas[1].source), "claude");
   quotas[1].count = 2;
+  quotas[1].updated = millis() - 120000;
   copyText(quotas[1].windows[0].label, sizeof(quotas[1].windows[0].label), "5h");
   quotas[1].windows[0].used = 24;
   quotas[1].windows[0].minutes = 300;

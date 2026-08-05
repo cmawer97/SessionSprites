@@ -274,6 +274,7 @@ Hook emission has a 0.5-second connection timeout, catches all errors, prints `{
 - Long-press an amber tile for about 0.8 seconds to show `ACK` locally.
 - When the last tile disappears, the LCD clears and its backlight switches off. Wi-Fi, touch, events, and OTA remain active so the next event wakes it.
 - Tap the sleeping screen to show the empty-session and network status for 10 seconds. Another tap restarts the timer; a session event replaces it immediately.
+- The empty screen also shows up to the three most recently reported subscription-usage cards, newest first. Values are cached in RAM and labelled with their age; hooks and Claude’s status line refresh them when the provider exposes new usage.
 
 Each terminal supplies its own session ID, so multiple sessions on the same or different computers occupy separate tiles. The newest four are retained.
 
@@ -289,7 +290,7 @@ Before relying on live sessions:
 4. Set `MOCK_MODE false`, rebuild, and confirm serial prints a Wi-Fi address and `/event` URL.
 5. Start one to four coding sessions and verify the layout expands correctly.
 6. End them and verify the layout contracts; the final tile should clear and the backlight should switch off.
-7. Tap the sleeping screen and verify the empty-session status appears, remains lit for 10 seconds, then clears and sleeps again.
+7. After a quota-bearing event, tap the sleeping screen and verify one to three usage cards resize as full, split, or one-plus-two layouts, remain lit for 10 seconds, then clear and sleep again.
 8. Disconnect and restore Wi-Fi to verify the offline banner and automatic reconnection.
 
 ## OTA updates
@@ -340,7 +341,7 @@ To calibrate touch, set `TOUCH_DEBUG true`, rebuild, and watch serial while touc
 
 ## Protocol and security boundaries
 
-The ESP32 accepts authenticated `POST /event` requests on port 8765. It incrementally reads at most 3072 HTTP bytes, parses at most 2048 JSON bytes, validates every field and length, stores at most four sessions, and uses local receipt time for displayed age and stale cleanup.
+The ESP32 accepts authenticated `POST /event` requests on port 8765. It incrementally reads at most 3072 HTTP bytes, parses at most 2048 JSON bytes, validates every field and length, stores at most four sessions and three recent subscription-usage records, and uses local receipt time for displayed age and stale cleanup. Usage values are not persisted across a reboot.
 
 Example state event:
 
