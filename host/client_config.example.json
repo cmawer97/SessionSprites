@@ -1,0 +1,5 @@
+{
+  "host": "session-sprites.local",
+  "port": 8765,
+  "token": "replace-with-the-device-event-token"
+}

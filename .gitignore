@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+.platformio/
+backups/
+host/client_config.json
+firmware/.pio/
+firmware/include/codex_status_config.h

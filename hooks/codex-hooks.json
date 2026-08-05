@@ -1,0 +1,66 @@
+{
+  "description": "Send redacted lifecycle state directly to the SessionSprites display.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"/absolute/path/SessionSprites/host/bridge.py\" emit codex auto",
+            "commandWindows": "py -3 \"C:\\absolute\\path\\SessionSprites\\host\\bridge.py\" emit codex auto",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"/absolute/path/SessionSprites/host/bridge.py\" emit codex auto",
+            "commandWindows": "py -3 \"C:\\absolute\\path\\SessionSprites\\host\\bridge.py\" emit codex auto",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"/absolute/path/SessionSprites/host/bridge.py\" emit codex auto",
+            "commandWindows": "py -3 \"C:\\absolute\\path\\SessionSprites\\host\\bridge.py\" emit codex auto",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"/absolute/path/SessionSprites/host/bridge.py\" emit codex auto",
+            "commandWindows": "py -3 \"C:\\absolute\\path\\SessionSprites\\host\\bridge.py\" emit codex auto",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"/absolute/path/SessionSprites/host/bridge.py\" emit codex auto",
+            "commandWindows": "py -3 \"C:\\absolute\\path\\SessionSprites\\host\\bridge.py\" emit codex auto",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}
