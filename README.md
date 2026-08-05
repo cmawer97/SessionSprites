@@ -18,7 +18,7 @@ Only the provider name, session ID, working-directory basename, state, timestamp
 - Adaptive layouts for one to four sessions: full screen, two columns, one-plus-two, or a 2×2 grid
 - Idle, working, attention, done, error, and offline colours
 - Tap for detail view; long-press an attention tile to acknowledge it locally
-- Automatic Wi-Fi reconnection, stale-session cleanup, and backlight sleep when empty
+- Automatic Wi-Fi reconnection, stale-session cleanup, and backlight sleep when empty; tap to wake it for 10 seconds
 - ChatGPT and Claude subscription quota bars when their documented local interfaces expose them
 - Authenticated direct events and optional authenticated over-the-air firmware updates
 - Mock mode for developing the UI without hooks or Wi-Fi
@@ -273,6 +273,7 @@ Hook emission has a 0.5-second connection timeout, catches all errors, prints `{
 - Tap a tile to open or close its detail view.
 - Long-press an amber tile for about 0.8 seconds to show `ACK` locally.
 - When the last tile disappears, the LCD clears and its backlight switches off. Wi-Fi, touch, events, and OTA remain active so the next event wakes it.
+- Tap the sleeping screen to show the empty-session and network status for 10 seconds. Another tap restarts the timer; a session event replaces it immediately.
 
 Each terminal supplies its own session ID, so multiple sessions on the same or different computers occupy separate tiles. The newest four are retained.
 
@@ -288,7 +289,8 @@ Before relying on live sessions:
 4. Set `MOCK_MODE false`, rebuild, and confirm serial prints a Wi-Fi address and `/event` URL.
 5. Start one to four coding sessions and verify the layout expands correctly.
 6. End them and verify the layout contracts; the final tile should clear and the backlight should switch off.
-7. Disconnect and restore Wi-Fi to verify the offline banner and automatic reconnection.
+7. Tap the sleeping screen and verify the empty-session status appears, remains lit for 10 seconds, then clears and sleeps again.
+8. Disconnect and restore Wi-Fi to verify the offline banner and automatic reconnection.
 
 ## OTA updates
 

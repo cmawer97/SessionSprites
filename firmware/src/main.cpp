@@ -25,6 +25,7 @@ constexpr size_t MAX_QUOTA_WINDOWS = 3;
 constexpr size_t MAX_HTTP_BYTES = 3072;
 constexpr size_t MAX_JSON_BYTES = 2048;
 constexpr uint32_t REQUEST_TIMEOUT_MS = 800;
+constexpr uint32_t SLEEP_WAKE_MS = 10000;
 constexpr uint32_t DONE_VISIBLE_MS = DONE_VISIBLE_SECONDS * 1000UL;
 constexpr uint32_t STALE_AFTER_MS = SESSION_STALE_MINUTES * 60UL * 1000UL;
 
@@ -144,6 +145,7 @@ bool servicesOnline = false;
 bool otaOnline = false;
 bool mdnsOnline = false;
 bool backlightOn = true;
+bool emptyWakeActive = false;
 WiFiServer eventServer(EVENT_PORT);
 WiFiClient eventClient;
 String requestBuffer;
@@ -151,6 +153,7 @@ uint32_t requestStarted = 0;
 uint32_t lastWifiAttempt = 0;
 uint32_t lastPaint = 0;
 uint32_t lastStaleCheck = 0;
+uint32_t emptyWakeStarted = 0;
 
 bool touchWasDown = false;
 bool longPressFired = false;
@@ -334,8 +337,22 @@ void drawNetworkBanner() {
   lcd.drawString("WI-FI OFFLINE", SCREEN_W / 2, SCREEN_H - 8);
 }
 
+void drawEmptyWakeScreen() {
+  lcd.fillScreen(TFT_BLACK);
+  lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+  lcd.setTextDatum(MC_DATUM);
+  lcd.setTextSize(3);
+  lcd.drawString("SessionSprites", SCREEN_W / 2, 84);
+  lcd.setTextSize(2);
+  lcd.drawString("NO ACTIVE SESSIONS", SCREEN_W / 2, 125);
+  lcd.setTextSize(1);
+  String network = wifiOnline ? String(DEVICE_HOSTNAME) + ".local  " + WiFi.localIP().toString()
+                              : "WI-FI OFFLINE";
+  lcd.drawString(network, SCREEN_W / 2, 158);
+}
+
 void updateBacklight() {
-  bool shouldBeOn = MOCK_MODE || tileCount > 0;
+  bool shouldBeOn = MOCK_MODE || tileCount > 0 || emptyWakeActive;
   if (shouldBeOn == backlightOn) return;
   backlightOn = shouldBeOn;
   lcd.setBrightness(backlightOn ? DISPLAY_BRIGHTNESS : 0);
@@ -371,8 +388,12 @@ void render() {
     drawQuotaBars({0, 0, SCREEN_W, SCREEN_H}, tile.source, background, SCREEN_H - 5);
   } else {
     detailTile = -1;
-    lcd.fillScreen(TFT_BLACK);
-    for (size_t index = 0; index < tileCount; ++index) drawTile(index);
+    if (emptyWakeActive && !tileCount) {
+      drawEmptyWakeScreen();
+    } else {
+      lcd.fillScreen(TFT_BLACK);
+      for (size_t index = 0; index < tileCount; ++index) drawTile(index);
+    }
   }
   drawNetworkBanner();
   lcd.endWrite();
@@ -508,12 +529,14 @@ bool removeTile(const char* source, const char* id) {
   }
   for (size_t index = existing; index + 1 < tileCount; ++index) tiles[index] = tiles[index + 1];
   tiles[--tileCount] = Tile{};
+  if (!tileCount) emptyWakeActive = false;
   detailTile = *detailId ? findTile(detailSource, detailId) : -1;
   pressedTile = -1;
   return true;
 }
 
 void updateTile(const char* source, const char* id, const char* project, const char* state) {
+  emptyWakeActive = false;
   char detailSource[9]{};
   char detailId[65]{};
   if (detailTile >= 0 && detailTile < static_cast<int>(tileCount)) {
@@ -762,6 +785,18 @@ void handleTouch() {
     lastTouchDebug = now;
     Serial.printf("touch x=%ld y=%ld\n", static_cast<long>(x), static_cast<long>(y));
   }
+  if (!MOCK_MODE && !tileCount) {
+    if (down && !touchWasDown) {
+      touchWasDown = true;
+      emptyWakeActive = true;
+      emptyWakeStarted = now;
+      Serial.println("touch wake (10 seconds)");
+      render();
+    } else if (!down) {
+      touchWasDown = false;
+    }
+    return;
+  }
   if (down && !touchWasDown) {
     touchWasDown = true;
     longPressFired = false;
@@ -867,6 +902,10 @@ void loop() {
   }
 
   uint32_t now = millis();
+  if (emptyWakeActive && !tileCount && now - emptyWakeStarted >= SLEEP_WAKE_MS) {
+    emptyWakeActive = false;
+    render();
+  }
   if (!MOCK_MODE && now - lastStaleCheck >= 1000) {
     lastStaleCheck = now;
     removeExpiredTiles();
