@@ -1,6 +1,6 @@
 # SessionSprites
 
-SessionSprites is a tiny desk display for up to four concurrent Codex CLI and Claude Code sessions. It runs on an ESP32-2432S028R “Cheap Yellow Display” (CYD) and shows each session as a coloured tile with its source, project, short ID, state, age, and a simple face.
+SessionSprites is a tiny desk display for up to four concurrent Codex CLI and Claude Code sessions. It runs on an ESP32-2432S028R “Cheap Yellow Display” (CYD) and shows each session on a black adaptive tile with its source, project, short ID, state, age, and animated ASCII emoji.
 
 The display talks directly to each coding machine over the local network. There is no always-running host process, cloud service, MQTT broker, database, Docker container, or inbound firewall rule.
 
@@ -16,7 +16,9 @@ Only the provider name, session ID, working-directory basename, state, timestamp
 ## Features
 
 - Adaptive layouts for one to four sessions: full screen, two columns, one-plus-two, or a 2×2 grid
-- Idle, working, attention, done, error, and offline colours
+- Playful animated state faces: thinking, celebrating, blinking, acknowledging, sleeping, and error reactions
+- Bright blue Codex/ChatGPT characters and bright orange Claude characters on an always-black background
+- Non-blocking pop-in and wave/shrink removal transitions
 - Tap for detail view; long-press an attention tile to acknowledge it locally
 - Automatic Wi-Fi reconnection, stale-session cleanup, and backlight sleep when empty; tap to wake it for 10 seconds
 - ChatGPT and Claude subscription quota bars when their documented local interfaces expose them
@@ -201,7 +203,7 @@ python host\test_bridge.py
 python3 host/test_bridge.py
 ```
 
-The test covers lifecycle normalization, simultaneous IDs, bearer authentication, private-content redaction, quota parsing, and non-destructive hook merging.
+The test covers lifecycle normalization, simultaneous IDs, bearer authentication, private-content redaction, quota parsing, cancellation monitoring, and non-destructive hook merging.
 
 ## 6. Enable Codex hooks
 
@@ -222,12 +224,15 @@ The installer atomically merges hooks into `~/.codex/hooks.json` and preserves u
 | `SessionStart` | idle |
 | `UserPromptSubmit` | working |
 | `PermissionRequest` | attention |
+| `PostToolUse` | working |
 | `Stop` | done |
 | `SessionEnd` | remove |
 
-Codex can defer `SessionEnd` after `/quit`. The green `done` tile therefore expires after `DONE_VISIBLE_SECONDS` (15 seconds by default), while an explicit `SessionEnd` removes it immediately.
+Codex can defer `SessionEnd` after `/quit`. The happy `done` character therefore remains visible for `DONE_VISIBLE_SECONDS` (15 seconds by default), while an explicit `SessionEnd` starts its removal animation immediately.
 
-On session start and stop, the client asks the installed `codex app-server` for ChatGPT quota windows and sends only their percentages and durations. API-key-only sessions do not expose ChatGPT subscription allowance through this interface. Codex `/status` and `/usage` remain authoritative.
+Codex does not currently expose a cancellation lifecycle hook. After `UserPromptSubmit`, the client starts a detached helper which tails the hook's `transcript_path` for the current CLI's small `turn_aborted` or `task_complete` metadata record. An aborted turn returns to `idle`; a completed turn is left to the normal `Stop` hook. The helper reads bounded lines, ignores prompts and responses, and exits when that exact `turn_id` finishes. Codex documents `transcript_path` but warns that its JSONL format is not stable; this fallback is verified against Codex CLI 0.144.4 and fails harmlessly if the format changes.
+
+On session start, stop, prompt submission, and cancellation, the client asks the installed `codex app-server` for available ChatGPT quota windows and sends only their percentages and durations. Some account plans expose only one weekly window; the display shows whichever windows Codex returns. API-key-only sessions do not expose ChatGPT subscription allowance through this interface. Codex `/status` and `/usage` remain authoritative.
 
 The equivalent manual configuration is in [`hooks/codex-hooks.json`](hooks/codex-hooks.json).
 
@@ -255,23 +260,24 @@ An existing status line is preserved. To replace it deliberately:
 python3 host/bridge.py install claude --replace-statusline
 ```
 
-Claude mappings also include permission notifications as `attention` and `StopFailure` as `error`. The manual configuration is in [`hooks/claude-settings.json`](hooks/claude-settings.json).
+Claude mappings also include permission notifications as `attention`, `PostToolBatch` as `working`, and `StopFailure` as `error`. The manual configuration is in [`hooks/claude-settings.json`](hooks/claude-settings.json).
 
-Hook emission has a 0.5-second connection timeout, catches all errors, prints `{}`, and exits successfully. An unavailable display will not interrupt Codex or Claude.
+Hook emission has a one-second connection timeout, catches all errors, prints `{}`, and exits successfully. Codex cancellation monitoring is launched independently of the display response, so a slow or unavailable display will not interrupt Codex or leave the helper unstarted.
 
 ## Using the display
 
-| State | Colour | Meaning |
+| State | Character animation | Meaning |
 | --- | --- | --- |
-| idle | dim grey | session open, waiting for input |
-| working | blue/cyan | assistant is processing |
-| attention | amber | permission or user action needed |
-| done | green | turn completed |
-| error | red | turn failed |
-| offline/stale | dark grey | network or freshness problem |
+| idle | relieved face | session open, waiting for input |
+| working | thinking face | assistant is processing |
+| attention | hugging face | permission or user action needed |
+| done | randomized smile, grin, wink, salute, halo, or sunglasses | turn completed |
+| error | screaming face | turn failed |
+| offline/stale | sleeping face | network or freshness problem |
 
 - Tap a tile to open or close its detail view.
-- Long-press an amber tile for about 0.8 seconds to show `ACK` locally.
+- Long-press an attention tile for about 0.8 seconds to switch it to the cheerful `ACK` animation locally.
+- `idle` and `done` tiles dismiss after `DONE_VISIBLE_SECONDS` (15 seconds by default).
 - When the last tile disappears, the LCD clears and its backlight switches off. Wi-Fi, touch, events, and OTA remain active so the next event wakes it.
 - Tap the sleeping screen to show the empty-session and network status for 10 seconds. Another tap restarts the timer; a session event replaces it immediately.
 - The empty screen also shows up to the three most recently reported subscription-usage cards, newest first. Values are cached in RAM and labelled with their age; hooks and Claude’s status line refresh them when the provider exposes new usage.
@@ -280,18 +286,19 @@ Each terminal supplies its own session ID, so multiple sessions on the same or d
 
 ## Mock mode and smoke test
 
-Leave `MOCK_MODE true` in a fresh example configuration to test the screen without Wi-Fi. It renders four tiles showing working, attention, done, and error states plus mock quota bars.
+Leave `MOCK_MODE true` in a fresh example configuration to test the screen without Wi-Fi. It renders four black tiles showing working, attention, done, and error animations in both provider colours plus mock quota bars.
 
 Before relying on live sessions:
 
-1. Confirm the mock 2×2 grid is landscape and has four distinct colours.
+1. Confirm the mock 2×2 grid is landscape, borderless, black, and has blue Codex and orange Claude faces.
 2. Tap every tile and verify detail view opens and closes.
-3. Long-press the amber tile and verify `ACK` appears.
-4. Set `MOCK_MODE false`, rebuild, and confirm serial prints a Wi-Fi address and `/event` URL.
-5. Start one to four coding sessions and verify the layout expands correctly.
-6. End them and verify the layout contracts; the final tile should clear and the backlight should switch off.
-7. After a quota-bearing event, tap the sleeping screen and verify one to three usage cards resize as full, split, or one-plus-two layouts, remain lit for 10 seconds, then clear and sleep again.
-8. Disconnect and restore Wi-Fi to verify the offline banner and automatic reconnection.
+3. Verify the thinking bubbles, happy bounce, attention blink, and error shake animate without whole-screen flicker.
+4. Long-press the attention tile and verify its face changes to the `ACK` animation.
+5. Set `MOCK_MODE false`, rebuild, and confirm serial prints a Wi-Fi address and `/event` URL.
+6. Start one to four coding sessions and verify new faces pop in before settling into the active animation.
+7. End them and verify each face waves and shrinks before the layout contracts; the final tile should clear and the backlight should switch off.
+8. After a quota-bearing event, tap the sleeping screen and verify one to three usage cards resize as full, split, or one-plus-two layouts, remain lit for 10 seconds, then clear and sleep again.
+9. Disconnect and restore Wi-Fi to verify the black offline banner and automatic reconnection.
 
 ## OTA updates
 
@@ -335,7 +342,7 @@ The confirmed defaults are display rotation 3, ST7789 SPI mode 3, touch rotation
 | No serial port appears | Try the other USB connector/cable and confirm it is a data cable; install a CH340 driver if the OS lacks one |
 | Upload cannot connect | Use the BOOT/RESET sequence above and close any serial monitor using the port |
 | Hooks run but no tile appears | Verify the board IP, port, token, LAN isolation, and serial diagnostics; prefer the IP over `.local` on slow Windows networks |
-| A green tile remains briefly after `/quit` | This is the configured `DONE_VISIBLE_SECONDS` grace period, not transcript activity |
+| A happy face remains briefly after `/quit` | This is the configured `DONE_VISIBLE_SECONDS` grace period, not transcript activity |
 
 To calibrate touch, set `TOUCH_DEBUG true`, rebuild, and watch serial while touching all four corners and the centre. Keep `TFT_ROTATION` fixed while adjusting the touch values.
 

@@ -21,6 +21,7 @@ from pathlib import Path
 
 MAX_INPUT = 65536
 MAX_EVENT = 2048
+MAX_ROLLOUT_LINE = 65536
 CONFIG_PATH = Path(__file__).with_name("client_config.json")
 SOURCES = {"codex", "claude"}
 STATES = {"idle", "working", "attention", "done", "error", "offline"}
@@ -28,6 +29,8 @@ EVENT_STATES = {
     "SessionStart": "idle",
     "UserPromptSubmit": "working",
     "PermissionRequest": "attention",
+    "PostToolUse": "working",
+    "PostToolBatch": "working",
     "Notification": "attention",
     "Stop": "done",
     "StopFailure": "error",
@@ -38,6 +41,7 @@ HOOK_EVENTS = {
         "SessionStart": "startup|resume|clear|compact",
         "UserPromptSubmit": None,
         "PermissionRequest": None,
+        "PostToolUse": None,
         "Stop": None,
         "SessionEnd": None,
     },
@@ -46,6 +50,7 @@ HOOK_EVENTS = {
         "UserPromptSubmit": None,
         "PermissionRequest": None,
         "Notification": "permission_prompt",
+        "PostToolBatch": None,
         "Stop": None,
         "StopFailure": None,
         "SessionEnd": None,
@@ -124,63 +129,189 @@ def extract_limits(source: str, payload: dict[str, object]) -> list[dict[str, in
             windows[1]["minutes"] = 10080
     else:
         result = payload.get("result")
-        rate = result.get("rateLimits") if isinstance(result, dict) else None
+        rate = None
+        if isinstance(result, dict):
+            by_id = result.get("rateLimitsByLimitId")
+            if isinstance(by_id, dict):
+                rate = by_id.get("codex")
+            if not isinstance(rate, dict):
+                rate = result.get("rateLimits")
         if not isinstance(rate, dict):
             return None
         windows = [_window(rate.get("primary")), _window(rate.get("secondary"))]
     return [window for window in windows if window][:3] or None
 
 
-def codex_limits(timeout: float = 1.5) -> list[dict[str, int | str]] | None:
-    executable = shutil.which("codex")
-    if not executable:
-        return None
-    process: subprocess.Popen[str] | None = None
-    try:
-        process = subprocess.Popen(
+class _CodexAppServer:
+    def __init__(self, timeout: float = 1.5):
+        executable = shutil.which("codex")
+        if not executable:
+            raise OSError("codex executable not found")
+        self.timeout = timeout
+        self.next_id = 1
+        self.lines: queue.Queue[str] = queue.Queue()
+        self.process = subprocess.Popen(
             [executable, "app-server", "--stdio"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        assert process.stdin and process.stdout
-        lines: queue.Queue[str] = queue.Queue()
-        threading.Thread(target=lambda: [lines.put(line) for line in process.stdout], daemon=True).start()
-        deadline = time.monotonic() + timeout
+        if not self.process.stdin or not self.process.stdout:
+            raise OSError("could not open Codex app-server pipes")
 
-        def send(message: dict[str, object]) -> None:
-            process.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
-            process.stdin.flush()
+        def read_lines() -> None:
+            assert self.process.stdout
+            for line in self.process.stdout:
+                self.lines.put(line)
 
-        def receive(wanted_id: int) -> dict[str, object] | None:
-            while time.monotonic() < deadline:
-                try:
-                    message = json.loads(lines.get(timeout=max(0.01, deadline - time.monotonic())))
-                except (json.JSONDecodeError, queue.Empty):
-                    continue
-                if isinstance(message, dict) and message.get("id") == wanted_id:
-                    return message
-            return None
+        threading.Thread(target=read_lines, daemon=True).start()
+        initialized = self.request(
+            "initialize",
+            {"clientInfo": {"name": "session_sprites", "title": "SessionSprites", "version": "0.1"}},
+        )
+        if not initialized:
+            self.close()
+            raise OSError("Codex app-server did not initialize")
+        self.notify("initialized", {})
 
-        send({"method": "initialize", "id": 1, "params": {"clientInfo": {"name": "session_sprites", "title": "SessionSprites", "version": "0.1"}}})
-        if not receive(1):
-            return None
-        send({"method": "initialized", "params": {}})
-        send({"method": "account/rateLimits/read", "id": 2})
-        message = receive(2)
-        return extract_limits("codex", message) if message else None
+    def _send(self, message: dict[str, object]) -> None:
+        assert self.process.stdin
+        self.process.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
+        self.process.stdin.flush()
+
+    def notify(self, method: str, params: dict[str, object]) -> None:
+        self._send({"method": method, "params": params})
+
+    def request(self, method: str, params: dict[str, object] | None = None) -> dict[str, object] | None:
+        request_id = self.next_id
+        self.next_id += 1
+        message: dict[str, object] = {"method": method, "id": request_id}
+        if params is not None:
+            message["params"] = params
+        self._send(message)
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            try:
+                response = json.loads(self.lines.get(timeout=max(0.01, deadline - time.monotonic())))
+            except (json.JSONDecodeError, queue.Empty):
+                continue
+            if isinstance(response, dict) and response.get("id") == request_id:
+                return response
+        return None
+
+    def close(self) -> None:
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+
+    def __enter__(self) -> _CodexAppServer:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
+
+
+def codex_limits(timeout: float = 1.5) -> list[dict[str, int | str]] | None:
+    try:
+        with _CodexAppServer(timeout) as server:
+            message = server.request("account/rateLimits/read")
+            return extract_limits("codex", message) if message else None
     except (OSError, BrokenPipeError):
         return None
-    finally:
-        if process and process.poll() is None:
-            process.terminate()
+
+
+def _rollout_event(line: bytes, turn_id: str) -> str:
+    try:
+        record = json.loads(line)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return ""
+    payload = record.get("payload") if isinstance(record, dict) and record.get("type") == "event_msg" else None
+    if not isinstance(payload, dict) or payload.get("turn_id") != turn_id:
+        return ""
+    return _text(payload.get("type"), 32)
+
+
+def watch_codex_turn(session_id: str, turn_id: str, project: str, transcript_path: str, timeout: float = 21600) -> None:
+    try:
+        config = load_config()
+        limits = codex_limits()
+        if limits:
             try:
-                process.wait(timeout=0.2)
-            except subprocess.TimeoutExpired:
-                process.kill()
+                post_event({"source": "codex", "limits": limits}, config)
+            except Exception:
+                pass
+
+        path = Path(transcript_path)
+        deadline = time.monotonic() + timeout
+        while not path.is_file() and time.monotonic() < deadline:
+            time.sleep(0.25)
+        with path.open("rb") as rollout:
+            rollout.seek(max(0, path.stat().st_size - MAX_ROLLOUT_LINE))
+            if rollout.tell():
+                rollout.readline(MAX_ROLLOUT_LINE + 1)
+            while time.monotonic() < deadline:
+                position = rollout.tell()
+                line = rollout.readline(MAX_ROLLOUT_LINE + 1)
+                if not line:
+                    time.sleep(0.25)
+                    continue
+                if not line.endswith(b"\n"):
+                    if len(line) <= MAX_ROLLOUT_LINE:
+                        rollout.seek(position)
+                        time.sleep(0.25)
+                    else:
+                        while line and not line.endswith(b"\n"):
+                            line = rollout.readline(MAX_ROLLOUT_LINE + 1)
+                    continue
+                event_type = _rollout_event(line, turn_id)
+                if event_type == "task_complete":
+                    return
+                if event_type == "turn_aborted":
+                    event: dict[str, object] = {
+                        "id": session_id,
+                        "source": "codex",
+                        "project": project,
+                        "state": "idle",
+                        "updated": int(time.time()),
+                    }
+                    limits = codex_limits()
+                    if limits:
+                        event["limits"] = limits
+                    post_event(event, config)
+                    return
+    except Exception:
+        pass
+
+
+def _launch_codex_watcher(payload: dict[str, object], event: dict[str, object]) -> None:
+    session_id = _text(payload.get("session_id"), 64)
+    turn_id = _text(payload.get("turn_id"), 64)
+    transcript_path = _text(payload.get("transcript_path"), 2048)
+    project = _text(event.get("project"), 24, "(unknown)")
+    if not session_id or not turn_id or not transcript_path:
+        return
+    kwargs: dict[str, object] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "watch-codex", session_id, turn_id, project, transcript_path],
+        **kwargs,
+    )
 
 
 def load_config(path: Path = CONFIG_PATH) -> dict[str, object]:
@@ -202,7 +333,7 @@ def post_event(event: dict[str, object], config: dict[str, object]) -> None:
     body = json.dumps(event, separators=(",", ":")).encode()
     if len(body) > MAX_EVENT:
         raise ValueError("event too large")
-    connection = http.client.HTTPConnection(str(config["host"]), int(config["port"]), timeout=0.5)
+    connection = http.client.HTTPConnection(str(config["host"]), int(config["port"]), timeout=1.0)
     try:
         connection.request(
             "POST",
@@ -230,12 +361,19 @@ def _read_stdin() -> dict[str, object]:
 
 def emit(source: str, state: str) -> None:
     try:
-        event = normalize_hook(source, state, _read_stdin())
+        payload = _read_stdin()
+        event = normalize_hook(source, state, payload)
         if source == "codex" and event.get("state") in {"idle", "done"}:
             limits = codex_limits()
             if limits:
                 event["limits"] = limits
-        post_event(event, load_config())
+        config = load_config()
+        try:
+            post_event(event, config)
+        except Exception:
+            pass
+        if source == "codex" and event.get("state") == "working":
+            _launch_codex_watcher(payload, event)
     except Exception:
         pass
     finally:
@@ -368,6 +506,11 @@ def main(argv: list[str] | None = None) -> int:
     install_parser = commands.add_parser("install", help="merge global lifecycle hooks for this machine")
     install_parser.add_argument("source", choices=sorted(SOURCES))
     install_parser.add_argument("--replace-statusline", action="store_true")
+    watch_parser = commands.add_parser("watch-codex", help="monitor one Codex turn (used by hooks)")
+    watch_parser.add_argument("session_id")
+    watch_parser.add_argument("turn_id")
+    watch_parser.add_argument("project")
+    watch_parser.add_argument("transcript_path")
     args = parser.parse_args(argv)
     if args.command == "emit":
         emit(args.source, args.state)
@@ -375,6 +518,8 @@ def main(argv: list[str] | None = None) -> int:
         claude_statusline()
     elif args.command == "configure":
         configure()
+    elif args.command == "watch-codex":
+        watch_codex_turn(args.session_id, args.turn_id, args.project, args.transcript_path)
     else:
         install(args.source, args.replace_statusline)
     return 0

@@ -13,7 +13,10 @@
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
 
+#include <cmath>
 #include <cstring>
+
+#include "noto_ascii_frames.h"
 
 namespace {
 
@@ -25,7 +28,9 @@ constexpr size_t MAX_SUBSCRIPTIONS = 3;
 constexpr size_t MAX_QUOTA_WINDOWS = 3;
 constexpr size_t MAX_HTTP_BYTES = 3072;
 constexpr size_t MAX_JSON_BYTES = 2048;
-constexpr uint32_t REQUEST_TIMEOUT_MS = 800;
+constexpr uint32_t REQUEST_TIMEOUT_MS = 1500;
+constexpr uint32_t FACE_FRAME_MS = noto_ascii::FRAME_MS;
+constexpr uint32_t TILE_TRANSITION_MS = 480;
 constexpr uint32_t SLEEP_WAKE_MS = 10000;
 constexpr uint32_t DONE_VISIBLE_MS = DONE_VISIBLE_SECONDS * 1000UL;
 constexpr uint32_t STALE_AFTER_MS = SESSION_STALE_MINUTES * 60UL * 1000UL;
@@ -115,6 +120,8 @@ struct Tile {
   char project[25]{};
   char state[11]{};
   uint32_t updated{};
+  uint32_t appeared{};
+  uint32_t leaving{};
   bool acknowledged{};
 };
 
@@ -139,6 +146,13 @@ struct Quota {
 };
 
 CydDisplay lcd;
+lgfx::LGFX_Sprite faceSprite0(&lcd);
+lgfx::LGFX_Sprite faceSprite1(&lcd);
+lgfx::LGFX_Sprite faceSprite2(&lcd);
+lgfx::LGFX_Sprite faceSprite3(&lcd);
+lgfx::LGFX_Sprite* faceSprites[] = {&faceSprite0, &faceSprite1, &faceSprite2, &faceSprite3};
+int faceSpriteWidths[4]{};
+int faceSpriteHeights[4]{};
 Tile tiles[4];
 Quota quotas[MAX_SUBSCRIPTIONS];
 size_t tileCount = 0;
@@ -156,6 +170,7 @@ String requestBuffer;
 uint32_t requestStarted = 0;
 uint32_t lastWifiAttempt = 0;
 uint32_t lastPaint = 0;
+uint32_t lastFacePaint = 0;
 uint32_t lastStaleCheck = 0;
 uint32_t emptyWakeStarted = 0;
 
@@ -211,13 +226,25 @@ bool isState(const char* state) {
   return false;
 }
 
-uint16_t stateColor(const Tile& tile) {
-  if (std::strcmp(tile.state, "working") == 0) return lcd.color565(0, 74, 112);
-  if (std::strcmp(tile.state, "attention") == 0) return lcd.color565(185, 105, 0);
-  if (std::strcmp(tile.state, "done") == 0) return lcd.color565(0, 105, 52);
-  if (std::strcmp(tile.state, "error") == 0) return lcd.color565(145, 20, 25);
-  if (std::strcmp(tile.state, "idle") == 0) return lcd.color565(50, 55, 60);
-  return lcd.color565(25, 28, 30);
+uint16_t providerColor(const Tile& tile, bool dim = false) {
+  bool claude = std::strcmp(tile.source, "claude") == 0;
+  if (dim) return claude ? lcd.color565(125, 78, 38) : lcd.color565(35, 90, 120);
+  return claude ? lcd.color565(255, 181, 92) : lcd.color565(88, 205, 255);
+}
+
+uint16_t providerColor(const char* source) {
+  return std::strcmp(source, "claude") == 0 ? lcd.color565(255, 181, 92)
+                                             : lcd.color565(88, 205, 255);
+}
+
+uint16_t asciiLevelColor(const Tile& tile, int level, bool dim) {
+  int brightness = 26 + level * 9;
+  if (dim) brightness = brightness * 55 / 100;
+  bool claude = std::strcmp(tile.source, "claude") == 0;
+  int red = (claude ? 255 : 88) * brightness / 100;
+  int green = (claude ? 181 : 205) * brightness / 100;
+  int blue = (claude ? 92 : 255) * brightness / 100;
+  return lcd.color565(min(255, red), min(255, green), min(255, blue));
 }
 
 String clipped(const char* value, size_t length) {
@@ -257,13 +284,20 @@ TileRect adaptiveRect(size_t count, int index, int top, int height) {
 
 TileRect tileRect(int index) { return adaptiveRect(tileCount, index, 0, SCREEN_H); }
 
+TileRect faceRect(const TileRect& area) {
+  bool tall = area.h > TILE_H;
+  int top = area.y + (tall ? 50 : 40);
+  int bottom = area.y + area.h - (tall ? 52 : 19);
+  return {area.x + 4, top, area.w - 8, bottom - top};
+}
+
 uint16_t quotaColor(uint8_t used) {
   if (used >= 85) return lcd.color565(240, 55, 45);
   if (used >= 60) return lcd.color565(245, 170, 25);
   return lcd.color565(50, 220, 130);
 }
 
-void drawQuotaBars(const TileRect& area, const Quota* quota, uint16_t background, int bottom) {
+void drawQuotaBars(const TileRect& area, const Quota* quota, int bottom) {
   if (!quota || !quota->count) return;
   const int rowHeight = 10;
   const int start = bottom - quota->count * rowHeight;
@@ -274,7 +308,7 @@ void drawQuotaBars(const TileRect& area, const Quota* quota, uint16_t background
     const QuotaWindow& window = quota->windows[index];
     int y = start + index * rowHeight;
     String label = *window.label ? window.label : windowLabel(window.minutes);
-    lcd.setTextColor(TFT_WHITE, background);
+    lcd.setTextColor(TFT_WHITE, TFT_BLACK);
     lcd.setTextDatum(ML_DATUM);
     lcd.drawString(label, area.x + 5, y + 4);
     lcd.fillRect(trackX, y + 1, trackW, 6, lcd.color565(28, 32, 35));
@@ -285,78 +319,519 @@ void drawQuotaBars(const TileRect& area, const Quota* quota, uint16_t background
   }
 }
 
-void drawFace(int x, int y, int radius, const Tile& tile) {
-  const uint16_t color = TFT_WHITE;
-  lcd.drawCircle(x, y, radius, color);
-  const int eyeX = radius / 3;
-  const int eyeY = radius / 4;
-  if (std::strcmp(tile.state, "error") == 0) {
-    for (int side : {-1, 1}) {
-      int ex = x + side * eyeX;
-      lcd.drawLine(ex - 3, y - eyeY - 3, ex + 3, y - eyeY + 3, color);
-      lcd.drawLine(ex + 3, y - eyeY - 3, ex - 3, y - eyeY + 3, color);
-    }
-  } else if (std::strcmp(tile.state, "offline") == 0) {
-    lcd.drawLine(x - eyeX - 3, y - eyeY, x - eyeX + 3, y - eyeY, color);
-    lcd.drawLine(x + eyeX - 3, y - eyeY, x + eyeX + 3, y - eyeY, color);
+TileRect tileFaceRect(const TileRect& area, const Quota* quota) {
+  TileRect box = faceRect(area);
+  if (area.h <= TILE_H && quota && quota->count) {
+    box.w -= area.w > TILE_W ? 108 : 62;
+  }
+  return box;
+}
+
+void drawCompactQuotaBars(const TileRect& area, const TileRect& face, const Quota* quota) {
+  if (area.h > TILE_H || !quota || !quota->count) return;
+  int left = face.x + face.w + 4;
+  int width = area.x + area.w - left - 5;
+  int rowHeight = face.h / quota->count;
+  lcd.setTextSize(1);
+  for (uint8_t index = 0; index < quota->count; ++index) {
+    const QuotaWindow& window = quota->windows[index];
+    int top = face.y + index * rowHeight;
+    String label = *window.label ? window.label : windowLabel(window.minutes);
+    lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    lcd.setTextDatum(TL_DATUM);
+    lcd.drawString(label, left, top);
+    lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+    lcd.setTextDatum(TR_DATUM);
+    lcd.drawString(String(window.used) + "%", left + width, top);
+    int barY = top + min(10, rowHeight - 5);
+    lcd.fillRect(left, barY, width, 4, lcd.color565(28, 32, 35));
+    lcd.fillRect(left, barY, width * window.used / 100, 4, quotaColor(window.used));
+  }
+}
+
+uint32_t faceSeed(const Tile& tile) {
+  uint32_t seed = 5381;
+  for (const char* character = tile.id; *character; ++character) seed = seed * 33U + *character;
+  return seed;
+}
+
+void strokeLine(lgfx::LGFX_Sprite& canvas, int x0, int y0, int x1, int y1, uint16_t color,
+                int width) {
+  for (int offset = -(width / 2); offset <= width / 2; ++offset) {
+    canvas.drawLine(x0, y0 + offset, x1, y1 + offset, color);
+  }
+}
+
+void strokeEllipse(lgfx::LGFX_Sprite& canvas, int x, int y, int rx, int ry, uint16_t color,
+                   int width) {
+  for (int offset = 0; offset < width && rx - offset > 1 && ry - offset > 1; ++offset) {
+    canvas.drawEllipse(x, y, rx - offset, ry - offset, color);
+  }
+}
+
+void strokeBezier(lgfx::LGFX_Sprite& canvas, int x0, int y0, int x1, int y1, int x2, int y2,
+                  uint16_t color, int width) {
+  for (int offset = -(width / 2); offset <= width / 2; ++offset) {
+    canvas.drawBezier(x0, y0 + offset, x1, y1 + offset, x2, y2 + offset, color);
+  }
+}
+
+void drawSparkle(lgfx::LGFX_Sprite& canvas, int x, int y, int radius, uint16_t color, int width) {
+  strokeLine(canvas, x - radius, y, x + radius, y, color, width);
+  strokeLine(canvas, x, y - radius, x, y + radius, color, width);
+  if (radius > 4) {
+    strokeLine(canvas, x - radius / 2, y - radius / 2, x + radius / 2, y + radius / 2, color, 1);
+    strokeLine(canvas, x + radius / 2, y - radius / 2, x - radius / 2, y + radius / 2, color, 1);
+  }
+}
+
+void drawHappyEye(lgfx::LGFX_Sprite& canvas, int x, int y, int radius, uint16_t color, int width) {
+  strokeBezier(canvas, x - radius, y + radius / 3, x, y - radius, x + radius, y + radius / 3,
+               color, width);
+}
+
+void drawEye(lgfx::LGFX_Sprite& canvas, int x, int y, int rx, int ry, int lookX, int lookY,
+             uint16_t color, int width) {
+  strokeEllipse(canvas, x, y, rx, ry, color, width);
+  canvas.fillCircle(x + lookX, y + lookY, max(1, width), color);
+}
+
+void drawRaisedArm(lgfx::LGFX_Sprite& canvas, int shoulderX, int shoulderY, int handX, int handY,
+                   int direction, uint16_t color, int width) {
+  int elbowX = shoulderX + direction * 9;
+  int elbowY = shoulderY - 5;
+  strokeLine(canvas, shoulderX, shoulderY, elbowX, elbowY, color, width);
+  strokeLine(canvas, elbowX, elbowY, handX, handY, color, width);
+  strokeLine(canvas, handX, handY, handX + direction * 2, handY - 5, color, width);
+  strokeLine(canvas, handX, handY, handX + direction * 5, handY - 2, color, width);
+  strokeLine(canvas, handX, handY, handX + direction * 5, handY + 2, color, width);
+}
+
+void ensureFaceSprite(int index, int width, int height) {
+  if (faceSpriteWidths[index] == width && faceSpriteHeights[index] == height) return;
+  lgfx::LGFX_Sprite& sprite = *faceSprites[index];
+  sprite.deleteSprite();
+  sprite.setColorDepth(16);
+  if (sprite.createSprite(width, height)) {
+    faceSpriteWidths[index] = width;
+    faceSpriteHeights[index] = height;
   } else {
-    lcd.fillCircle(x - eyeX, y - eyeY, radius > 20 ? 3 : 2, color);
-    lcd.fillCircle(x + eyeX, y - eyeY, radius > 20 ? 3 : 2, color);
+    faceSpriteWidths[index] = 0;
+    faceSpriteHeights[index] = 0;
+    Serial.printf("face buffer allocation failed: %dx%d, free heap %u\n", width, height,
+                  ESP.getFreeHeap());
+  }
+}
+
+void releaseUnusedFaceSprites(size_t keep) {
+  for (size_t index = keep; index < 4; ++index) {
+    if (!faceSpriteWidths[index] && !faceSpriteHeights[index]) continue;
+    faceSprites[index]->deleteSprite();
+    faceSpriteWidths[index] = 0;
+    faceSpriteHeights[index] = 0;
+  }
+}
+
+struct AsciiArt {
+  const char* rows[8];
+};
+
+const AsciiArt& asciiArt(const Tile& tile, uint32_t now) {
+  static const AsciiArt entering[] = {
+      {{"", "", "", "        .", "", "", "", ""}},
+      {{"", "", "       ._.", "        ^", "", "", "", ""}},
+      {{"", "    _       _", "     .     .", "        ^", "      .---.", "", "", ""}},
+  };
+  static const AsciiArt leaving[] = {
+      {{" .             *", "      ^   ^    /", "       \\_/    /", "       BYE!  /", "         \\o/", "          |", "         / \\" , "*             ."}},
+      {{"", "", "      ^   ^", "       \\_/", "       bye!", "       /|", "", ""}},
+      {{"", "", "", "       ._.", "        ^", "", "", ""}},
+      {{"", "", "", "        .", "", "", "", ""}},
+  };
+  static const AsciiArt working[] = {
+      {{" .             o", "    ___     ___", "   / o \\   / o \\" , "   \\___/ ^ \\___/", "        .--.", "      _/    \\_ /|", "     /  ...  \\/_|", "        hmm..."}},
+      {{"   .        (o)", "    ___     ___", "   /  o\\   /  o\\", "   \\___/ ^ \\___/", "        .--.", "      _/    \\_ |\\", "     / ...   \\\\|_", "       thinking"}},
+      {{" o          .", "    ___     ___", "   /o  \\   /o  \\" , "   \\___/ ^ \\___/", "          ?", "      _/----\\_ /|", "     /   ..  \\/_|", "       maybe..."}},
+      {{"      .       O", "     ---     ---", "        \\ ^ /", "        .--.", "      _/    \\_ |\\", "     /  ...  \\\\|_", "        wait...", ""}},
+  };
+  static const AsciiArt done[] = {
+      {{"*  \\         /  *", "    \\   ^ ^   /", " .       \\_/     .", "        .---.", "    \\o/ YES! \\o/", "     |       |", "    / \\  *  / \\" , "*               *"}},
+      {{" .   *     *   .", "   \\    ^ ^    /", "    \\   \\_/   /", "       '---'", "   _\\o  DONE  o/_", "      |     |", "     / \\   / \\" , "  *           *"}},
+      {{"*       .       *", " \\      ^ ^      /", "  \\     \\_/     /", "     .-'---'-." , "  \\o/  NICE!  \\o/", "   |           |", "  / \\    *    / \\" , ".       *       ."}},
+      {{"  .   *   .", "    \\ ^ ^ /", "     \\___/", "      /| |\\", "  *  / | | \\  *", "    /  | |  \\" , "       / \\" , "   nailed it!"}},
+  };
+  static const AsciiArt attention[] = {
+      {{"! !  __     __ ! !", "    /  \\   /  \\" , "    \\ O/ ^ \\O /", "        ___", "       / O \\" , "   ___/  !  \\___", "       LOOK!", "! !           ! !"}},
+      {{" !!  \\       /  !!", "      \\ O O /", "         ^", "       .---.", "      /  O  \\" , "  ___/   !   \\___", "      HELLO?", " !!             !!"}},
+      {{"!   !   !   !   !", "      O     O", "         ^", "       /---\\", "      |  O  |", "   __/   !   \\__", "      YOUR MOVE", "!   !   !   !   !"}},
+  };
+  static const AsciiArt acknowledged[] = {
+      {{"       .----.", "   ^   | OK |   /", "  -    '----'  /", "          ^   /", "       \\_____/", "        _/|", "       /_ | yep!", "         / \\"}},
+      {{"   *   .----.   *", "   ^   | ACK|  /", "  -    '----' /", "          ^  /", "      \\_____/", "       __/|", "      /__ | got it", "         / \\"}},
+  };
+  static const AsciiArt error[] = {
+      {{"x\\             /x", "  \\    X   X    /", "         ^", "      .-----.", "    _/ _____ \\_", "   /  /     \\  \\" , "      !! !!", "    * GLITCH *"}},
+      {{" x\\           /x", "   \\  X     X  /", "          ^", "      /-----\\", "    _/ _____ \\_", "   /  /     \\  \\" , "     !  !!  !", "      oh no."}},
+      {{"x\\     !       /x", "  \\     X X    /", "         ^", "      .-----." , "   __/ _____ \\__", "  /   /     \\   \\" , "      !! !!", "   ERROR ERROR"}},
+  };
+  static const AsciiArt idle[] = {
+      {{"", "     _       _", "    / o\\  ^ /o \\" , "    \\__/    \\__/", "        .--.", "      _/    \\_", "        easy...", "       /    \\"}},
+      {{"", "      _     _", "     /o\\ ^ /o\\", "     \\_/   \\_/", "       .----.", "      /      \\" , "       chill.", "      /      \\"}},
+      {{"", "     ---   ---", "         ^", "        .--.", "      _/    \\_", "", "       *blink*", ""}},
+  };
+  static const AsciiArt offline[] = {
+      {{"              z", "           z    Z", "     ___     ___", "      -   ^   -", "        _____", "       /     \\" , "      ... ...", "       offline"}},
+      {{"          z", "             Z", "     ___     ___", "       - ^ -", "        _____", "       /     \\" , "       . . .", "        snooze"}},
+      {{"               Z", "        z", "     ___     ___", "      -   ^   -", "        _____", "       /     \\" , "      ... ...", "      disconnected"}},
+  };
+
+  if (tile.leaving) {
+    uint32_t age = now - tile.leaving;
+    size_t frame = min<size_t>(3, age * 4 / TILE_TRANSITION_MS);
+    return leaving[frame];
+  }
+  uint32_t entranceAge = now - tile.appeared;
+  if (entranceAge < TILE_TRANSITION_MS) {
+    return entering[min<size_t>(2, entranceAge * 3 / TILE_TRANSITION_MS)];
   }
 
-  int mouthY = y + radius / 3;
-  if (std::strcmp(tile.state, "done") == 0) {
-    lcd.drawLine(x - radius / 3, mouthY - 2, x, mouthY + 4, color);
-    lcd.drawLine(x, mouthY + 4, x + radius / 3, mouthY - 2, color);
-  } else if (std::strcmp(tile.state, "attention") == 0) {
-    lcd.drawCircle(x, mouthY, radius > 20 ? 5 : 3, color);
-  } else if (std::strcmp(tile.state, "error") == 0) {
-    lcd.drawLine(x - radius / 3, mouthY + 3, x, mouthY - 3, color);
-    lcd.drawLine(x, mouthY - 3, x + radius / 3, mouthY + 3, color);
-  } else {
-    lcd.drawLine(x - radius / 3, mouthY, x + radius / 3, mouthY, color);
+  uint32_t seed = faceSeed(tile);
+  if (std::strcmp(tile.state, "working") == 0) return working[(now / 130 + seed) % 4];
+  if (std::strcmp(tile.state, "done") == 0) return done[(now / 105 + seed) % 4];
+  if (std::strcmp(tile.state, "attention") == 0) {
+    if (tile.acknowledged) return acknowledged[(now / 180 + seed) % 2];
+    return attention[(now / 90 + seed) % 3];
   }
+  if (std::strcmp(tile.state, "error") == 0) return error[(now / 75 + seed) % 3];
+  if (std::strcmp(tile.state, "offline") == 0) return offline[(now / 350 + seed) % 3];
+  if ((now + seed) % 3200 > 3060) return idle[2];
+  return idle[((now + seed) / 850) % 2];
+}
+
+void drawAsciiFace(const TileRect& box, const Tile& tile, int spriteIndex) {
+  if (box.w < 12 || box.h < 12) return;
+  ensureFaceSprite(spriteIndex, box.w, box.h);
+  lgfx::LGFX_Sprite& canvas = *faceSprites[spriteIndex];
+  if (!canvas.getBuffer()) {
+    lcd.fillRect(box.x, box.y, box.w, box.h, TFT_BLACK);
+    return;
+  }
+
+  uint32_t now = millis();
+  const noto_ascii::AnimationSet* set = &noto_ascii::COMPACT;
+  if (box.h >= 120) {
+    set = &noto_ascii::LARGE;
+  } else if (box.h >= 90 && box.w >= 200) {
+    set = &noto_ascii::DETAIL;
+  }
+  const noto_ascii::Animation* animation = &set->idle;
+  if (std::strcmp(tile.state, "working") == 0) {
+    animation = &set->working;
+  } else if (std::strcmp(tile.state, "done") == 0) {
+    animation = &set->done[(faceSeed(tile) ^ tile.updated) % noto_ascii::DONE_COUNT];
+  } else if (std::strcmp(tile.state, "attention") == 0) {
+    animation = tile.acknowledged ? &set->acknowledged : &set->attention;
+  } else if (std::strcmp(tile.state, "error") == 0) {
+    animation = &set->error;
+  } else if (std::strcmp(tile.state, "offline") == 0) {
+    animation = &set->offline;
+  }
+  int frameIndex = ((now - tile.updated) / noto_ascii::FRAME_MS) % animation->frameCount;
+  bool dim = std::strcmp(tile.state, "offline") == 0 ||
+             (tile.leaving && now - tile.leaving > TILE_TRANSITION_MS * 2 / 3);
+  canvas.fillSprite(TFT_BLACK);
+  canvas.setFont(&fonts::TomThumb);
+  canvas.setTextWrap(false);
+
+  // Each resolution is generated to fit its target at native 4x6 cells. Fractional
+  // settled scaling accumulates rounding error into a visible vertical seam.
+  float scale = 1.0f;
+  if (tile.leaving) {
+    float progress = min(1.0f, (now - tile.leaving) / static_cast<float>(TILE_TRANSITION_MS));
+    scale *= max(0.08f, 1.0f - progress);
+  } else {
+    uint32_t age = now - tile.appeared;
+    if (age < TILE_TRANSITION_MS) {
+      float progress = age / static_cast<float>(TILE_TRANSITION_MS);
+      float pop = progress < 0.72f ? 0.2f + progress * 1.39f
+                                   : 1.2f - (progress - 0.72f) * 0.714f;
+      scale *= pop;
+    }
+  }
+
+  float cellWidth = 4.0f * scale;
+  float cellHeight = 6.0f * scale;
+  float left = (box.w - set->width * cellWidth) / 2.0f;
+  float top = (box.h - set->height * cellHeight) / 2.0f;
+  canvas.setTextSize(scale);
+  static const char levels[] = " .:-=+*#%@";
+  int frameBytes = (set->width * set->height + 1) / 2;
+  for (int row = 0; row < set->height; ++row) {
+    for (int column = 0; column < set->width; ++column) {
+      int cell = row * set->width + column;
+      uint8_t packed = animation->data[frameIndex * frameBytes + cell / 2];
+      int level = cell & 1 ? packed & 0x0f : packed >> 4;
+      if (!level) continue;
+      canvas.setTextColor(asciiLevelColor(tile, level, dim), TFT_BLACK);
+      int x = static_cast<int>(left + column * cellWidth);
+      int baseline = static_cast<int>(top + (row + 1) * cellHeight - scale);
+      canvas.drawChar(static_cast<uint16_t>(levels[level]), x, baseline);
+    }
+  }
+  canvas.pushSprite(&lcd, box.x, box.y);
+}
+
+void drawLineEmoji(const TileRect& box, const Tile& tile, int spriteIndex) {
+  if (box.w < 12 || box.h < 12) return;
+  ensureFaceSprite(spriteIndex, box.w, box.h);
+  lgfx::LGFX_Sprite& canvas = *faceSprites[spriteIndex];
+  if (!canvas.getBuffer()) {
+    lcd.fillRect(box.x, box.y, box.w, box.h, TFT_BLACK);
+    return;
+  }
+  canvas.fillSprite(TFT_BLACK);
+
+  uint32_t now = millis();
+  uint32_t seed = faceSeed(tile);
+  float time = (now + seed % 997U) / 1000.0f;
+  float slow = sinf(time * 3.1415926f);
+  float quick = sinf(time * 8.0f);
+  int scale = 100;
+  int transitionDrop = 0;
+  bool wavingGoodbye = false;
+  if (tile.leaving) {
+    uint32_t age = now - tile.leaving;
+    wavingGoodbye = age < 230;
+    if (age > 150) {
+      uint32_t shrinking = min<uint32_t>(age - 150, TILE_TRANSITION_MS - 150);
+      scale = 100 - static_cast<int>(shrinking * 88 / (TILE_TRANSITION_MS - 150));
+      transitionDrop = static_cast<int>(shrinking * box.h / (TILE_TRANSITION_MS - 150) / 3);
+    }
+  } else {
+    uint32_t age = now - tile.appeared;
+    if (age < TILE_TRANSITION_MS) {
+      if (age < 320) {
+        scale = 24 + static_cast<int>(age * 86 / 320);
+      } else {
+        scale = 110 - static_cast<int>((age - 320) * 10 / (TILE_TRANSITION_MS - 320));
+      }
+    }
+  }
+
+  bool dim = std::strcmp(tile.state, "offline") == 0 ||
+             (tile.leaving && now - tile.leaving > TILE_TRANSITION_MS * 2 / 3);
+  uint16_t color = providerColor(tile, dim);
+  int baseRy = min(box.h * 40 / 100, box.w * 29 / 100);
+  int ry = max(3, baseRy * scale / 100);
+  int rx = max(4, ry * 11 / 10);
+  int stroke = max(1, baseRy / 16);
+  int bob = static_cast<int>(slow * max(1, baseRy / 14));
+  int shake = 0;
+  if (std::strcmp(tile.state, "error") == 0 && !tile.leaving) {
+    shake = static_cast<int>(quick * max(1, baseRy / 10));
+  }
+  int cx = box.w / 2 + shake;
+  int cy = box.h / 2 + bob + transitionDrop;
+  if (std::strcmp(tile.state, "done") == 0) cy -= static_cast<int>(fabsf(quick) * 2);
+  int eyeY = cy - ry / 5;
+  int eyeDx = rx * 2 / 5;
+  int eyeRx = max(2, rx / 7);
+  int eyeRy = max(2, ry / 6);
+
+  strokeEllipse(canvas, cx, cy, rx, ry, color, stroke);
+  if (ry > 18) {
+    strokeBezier(canvas, cx - rx / 2, cy - ry + 2, cx, cy - ry - max(2, ry / 10),
+                 cx + rx / 2, cy - ry + 2, color, stroke);
+    canvas.drawCircle(cx - rx + 1, cy + 1, max(2, ry / 7), color);
+    canvas.drawCircle(cx + rx - 1, cy + 1, max(2, ry / 7), color);
+  }
+
+  if (scale < 45) {
+    drawSparkle(canvas, cx, cy - ry - 3, max(2, baseRy / 8), color, 1);
+    canvas.pushSprite(&lcd, box.x, box.y);
+    return;
+  }
+
+  if (wavingGoodbye) {
+    int wave = static_cast<int>(quick * max(2, ry / 5));
+    drawHappyEye(canvas, cx - eyeDx, eyeY, eyeRx, color, stroke);
+    drawHappyEye(canvas, cx + eyeDx, eyeY, eyeRx, color, stroke);
+    strokeBezier(canvas, cx - rx / 3, cy + ry / 5, cx, cy + ry / 2, cx + rx / 3,
+                 cy + ry / 5, color, stroke);
+    drawRaisedArm(canvas, cx + rx * 3 / 4, cy + ry * 3 / 5, cx + rx + 6 + wave,
+                  cy - ry / 2, 1, color, stroke);
+    drawSparkle(canvas, cx - rx - 5, cy - ry / 2, max(2, ry / 8), color, 1);
+    canvas.pushSprite(&lcd, box.x, box.y);
+    return;
+  }
+
+  if (std::strcmp(tile.state, "working") == 0) {
+    int glance = static_cast<int>(sinf(time * 1.8f) * max(1, eyeRx / 2));
+    bool blink = static_cast<uint32_t>((now + seed) % 2700U) > 2600U;
+    if (blink) {
+      strokeLine(canvas, cx - eyeDx - eyeRx, eyeY, cx - eyeDx + eyeRx, eyeY, color, stroke);
+      strokeLine(canvas, cx + eyeDx - eyeRx, eyeY, cx + eyeDx + eyeRx, eyeY, color, stroke);
+    } else {
+      drawEye(canvas, cx - eyeDx, eyeY, eyeRx, eyeRy, glance, -1, color, stroke);
+      drawEye(canvas, cx + eyeDx, eyeY, eyeRx, eyeRy, glance, -1, color, stroke);
+    }
+    strokeLine(canvas, cx - eyeDx - eyeRx, eyeY - eyeRy - 4, cx - eyeDx + eyeRx,
+               eyeY - eyeRy - 2, color, stroke);
+    strokeLine(canvas, cx + eyeDx - eyeRx, eyeY - eyeRy - 2, cx + eyeDx + eyeRx,
+               eyeY - eyeRy - 5, color, stroke);
+    strokeBezier(canvas, cx - rx / 8, cy + ry / 4, cx + rx / 12, cy + ry / 7,
+                 cx + rx / 4, cy + ry / 4, color, stroke);
+    int chinX = cx + rx / 5;
+    int chinY = cy + ry * 2 / 3;
+    strokeLine(canvas, cx + rx + 5, cy + ry * 3 / 4, chinX + 4, chinY + 3, color, stroke);
+    strokeLine(canvas, chinX + 4, chinY + 3, chinX, chinY - 3, color, stroke);
+    strokeLine(canvas, chinX + 7, chinY + 2, chinX + 3, chinY - 5, color, 1);
+    int bubble = static_cast<int>((now / 280 + seed) % 3);
+    int bx = cx + rx + max(5, ry / 4);
+    int by = cy - ry + 2;
+    canvas.drawCircle(bx - ry / 5, by + ry / 3, max(1, ry / 12), color);
+    canvas.drawCircle(bx, by + ry / 6, max(2, ry / 9), color);
+    canvas.drawCircle(bx + ry / 4, by - ry / 8, max(3, ry / 6 + bubble), color);
+    for (int dot = 0; dot < 3; ++dot) {
+      int dotColor = dot == bubble ? max(2, stroke + 1) : max(1, stroke);
+      canvas.fillCircle(bx + ry / 4 + (dot - 1) * max(2, ry / 8), by - ry / 8,
+                        dotColor, color);
+    }
+  } else if (std::strcmp(tile.state, "done") == 0) {
+    drawHappyEye(canvas, cx - eyeDx, eyeY, eyeRx + 1, color, stroke);
+    drawHappyEye(canvas, cx + eyeDx, eyeY, eyeRx + 1, color, stroke);
+    strokeBezier(canvas, cx - rx / 2, cy + ry / 7, cx, cy + ry * 3 / 4, cx + rx / 2,
+                 cy + ry / 7, color, stroke);
+    strokeBezier(canvas, cx - rx / 3, cy + ry / 2, cx, cy + ry * 2 / 3, cx + rx / 3,
+                 cy + ry / 2, color, 1);
+    drawRaisedArm(canvas, cx - rx * 3 / 4, cy + ry * 3 / 5, cx - rx - 7,
+                  cy - ry / 2 + static_cast<int>(quick * 2), -1, color, stroke);
+    drawRaisedArm(canvas, cx + rx * 3 / 4, cy + ry * 3 / 5, cx + rx + 7,
+                  cy - ry / 2 - static_cast<int>(quick * 2), 1, color, stroke);
+    int drift = static_cast<int>((now / 70 + seed) % max(8, box.h / 3));
+    drawSparkle(canvas, max(5, cx - rx - 10), max(5, cy - ry / 2 - drift / 3),
+                max(2, ry / 8), color, 1);
+    drawSparkle(canvas, min(box.w - 6, cx + rx + 10), max(5, cy - ry + drift / 4),
+                max(2, ry / 10), color, 1);
+  } else if (std::strcmp(tile.state, "attention") == 0 && tile.acknowledged) {
+    drawHappyEye(canvas, cx - eyeDx, eyeY, eyeRx, color, stroke);
+    strokeLine(canvas, cx + eyeDx - eyeRx, eyeY, cx + eyeDx + eyeRx, eyeY, color, stroke);
+    strokeBezier(canvas, cx - rx / 3, cy + ry / 5, cx, cy + ry / 2, cx + rx / 3,
+                 cy + ry / 5, color, stroke);
+    int checkX = min(box.w - 10, cx + rx + 10);
+    int checkY = max(9, cy - ry / 2);
+    canvas.drawCircle(checkX, checkY, max(5, ry / 4), color);
+    strokeLine(canvas, checkX - ry / 8, checkY, checkX - 1, checkY + ry / 8, color, stroke);
+    strokeLine(canvas, checkX - 1, checkY + ry / 8, checkX + ry / 6, checkY - ry / 7, color,
+               stroke);
+  } else if (std::strcmp(tile.state, "attention") == 0) {
+    int pulse = max(0, static_cast<int>((quick + 1.0f) * ry / 30));
+    drawEye(canvas, cx - eyeDx, eyeY, eyeRx + pulse, eyeRy + pulse, 0, 0, color, stroke);
+    drawEye(canvas, cx + eyeDx, eyeY, eyeRx + pulse, eyeRy + pulse, 0, 0, color, stroke);
+    strokeLine(canvas, cx - eyeDx - eyeRx, eyeY - eyeRy - 5, cx - eyeDx + eyeRx,
+               eyeY - eyeRy - 7, color, stroke);
+    strokeLine(canvas, cx + eyeDx - eyeRx, eyeY - eyeRy - 7, cx + eyeDx + eyeRx,
+               eyeY - eyeRy - 5, color, stroke);
+    strokeEllipse(canvas, cx, cy + ry / 3, max(2, rx / 8), max(3, ry / 5), color, stroke);
+    canvas.drawCircle(cx - rx * 3 / 4, cy + ry / 3, max(2, ry / 9), color);
+    canvas.drawCircle(cx + rx * 3 / 4, cy + ry / 3, max(2, ry / 9), color);
+    int markX = min(box.w - 6, cx + rx + max(5, ry / 4));
+    int markY = max(4, cy - ry);
+    strokeLine(canvas, markX, markY, markX, markY + max(5, ry / 3), color, stroke + 1);
+    canvas.fillCircle(markX, markY + max(8, ry / 2), max(1, stroke), color);
+  } else if (std::strcmp(tile.state, "error") == 0) {
+    int cross = max(3, eyeRx);
+    strokeLine(canvas, cx - eyeDx - cross, eyeY - cross, cx - eyeDx + cross, eyeY + cross,
+               color, stroke);
+    strokeLine(canvas, cx - eyeDx + cross, eyeY - cross, cx - eyeDx - cross, eyeY + cross,
+               color, stroke);
+    strokeLine(canvas, cx + eyeDx - cross, eyeY - cross, cx + eyeDx + cross, eyeY + cross,
+               color, stroke);
+    strokeLine(canvas, cx + eyeDx + cross, eyeY - cross, cx + eyeDx - cross, eyeY + cross,
+               color, stroke);
+    strokeBezier(canvas, cx - rx / 3, cy + ry / 2, cx, cy + ry / 8, cx + rx / 3,
+                 cy + ry / 2, color, stroke);
+    int sweatX = min(box.w - 4, cx + rx + max(3, ry / 7));
+    int sweatY = cy - ry / 3 + static_cast<int>(fabsf(slow) * 4);
+    strokeLine(canvas, sweatX, sweatY - max(3, ry / 6), sweatX - max(2, ry / 9), sweatY,
+               color, 1);
+    strokeLine(canvas, sweatX - max(2, ry / 9), sweatY, sweatX + max(2, ry / 9), sweatY,
+               color, 1);
+    strokeLine(canvas, sweatX + max(2, ry / 9), sweatY, sweatX, sweatY - max(3, ry / 6),
+               color, 1);
+  } else if (std::strcmp(tile.state, "offline") == 0) {
+    strokeBezier(canvas, cx - eyeDx - eyeRx, eyeY, cx - eyeDx, eyeY + eyeRy / 2,
+                 cx - eyeDx + eyeRx, eyeY, color, stroke);
+    strokeBezier(canvas, cx + eyeDx - eyeRx, eyeY, cx + eyeDx, eyeY + eyeRy / 2,
+                 cx + eyeDx + eyeRx, eyeY, color, stroke);
+    strokeLine(canvas, cx - rx / 5, cy + ry / 3, cx + rx / 5, cy + ry / 3, color, stroke);
+    int zX = min(box.w - 10, cx + rx + 5);
+    int zY = max(6, cy - ry + static_cast<int>((now / 120 + seed) % max(5, ry / 2)));
+    int z = max(3, ry / 7);
+    strokeLine(canvas, zX - z, zY - z, zX + z, zY - z, color, 1);
+    strokeLine(canvas, zX + z, zY - z, zX - z, zY + z, color, 1);
+    strokeLine(canvas, zX - z, zY + z, zX + z, zY + z, color, 1);
+  } else {
+    bool blink = static_cast<uint32_t>((now + seed) % 3200U) > 3060U;
+    if (blink) {
+      strokeLine(canvas, cx - eyeDx - eyeRx, eyeY, cx - eyeDx + eyeRx, eyeY, color, stroke);
+      strokeLine(canvas, cx + eyeDx - eyeRx, eyeY, cx + eyeDx + eyeRx, eyeY, color, stroke);
+    } else {
+      drawEye(canvas, cx - eyeDx, eyeY, eyeRx, eyeRy, 0, 0, color, stroke);
+      drawEye(canvas, cx + eyeDx, eyeY, eyeRx, eyeRy, 0, 0, color, stroke);
+    }
+    strokeBezier(canvas, cx - rx / 4, cy + ry / 4, cx, cy + ry * 2 / 5, cx + rx / 4,
+                 cy + ry / 4, color, stroke);
+    int breath = static_cast<int>((slow + 1.0f) * max(1, ry / 12));
+    strokeBezier(canvas, cx - rx / 2, cy + ry - 1, cx, cy + ry + breath,
+                 cx + rx / 2, cy + ry - 1, color, 1);
+  }
+
+  canvas.pushSprite(&lcd, box.x, box.y);
 }
 
 void drawTile(int index) {
   TileRect area = tileRect(index);
   const Tile& tile = tiles[index];
-  uint16_t background = stateColor(tile);
   bool tall = area.h > TILE_H;
   bool large = tall && area.w > TILE_W;
-  lcd.fillRect(area.x, area.y, area.w, area.h, background);
-  lcd.drawRect(area.x, area.y, area.w, area.h, TFT_LIGHTGREY);
-  lcd.setTextColor(TFT_WHITE, background);
+  lcd.fillRect(area.x, area.y, area.w, area.h, TFT_BLACK);
+  lcd.setTextColor(TFT_WHITE, TFT_BLACK);
   lcd.setTextDatum(TL_DATUM);
   lcd.setTextSize(1);
   String source = tile.source;
   source.toUpperCase();
   lcd.drawString(source, area.x + 7, area.y + 6);
+  lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
   lcd.setTextDatum(TR_DATUM);
   lcd.drawString(clipped(tile.id, area.w > TILE_W ? 16 : 8), area.x + area.w - 7, area.y + 6);
+  lcd.setTextColor(TFT_WHITE, TFT_BLACK);
   lcd.setTextDatum(TL_DATUM);
   lcd.setTextSize(large ? 3 : 2);
   lcd.drawString(clipped(tile.project, area.w > TILE_W ? 18 : 12), area.x + 7, area.y + 22);
   const Quota* quota = findQuota(tile.source);
-  uint8_t windowCount = quota ? quota->count : 0;
-  drawFace(area.x + area.w / 2, area.y + (tall ? 105 : windowCount >= 3 ? 56 : 61),
-           tall ? (large ? 34 : 27) : windowCount >= 3 ? 12 : 14, tile);
-  drawQuotaBars(area, quota, background, area.y + area.h - 21);
+  TileRect face = tileFaceRect(area, quota);
+  drawAsciiFace(face, tile, index);
+  if (tall) {
+    drawQuotaBars(area, quota, area.y + area.h - 21);
+  } else {
+    drawCompactQuotaBars(area, face, quota);
+  }
   lcd.setTextSize(1);
   lcd.setTextDatum(BL_DATUM);
-  String state = tile.state;
+  String state = tile.leaving ? "bye bye" : tile.state;
   state.toUpperCase();
   if (tile.acknowledged) state += " ACK";
   lcd.drawString(state, area.x + 7, area.y + area.h - 7);
+  lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
   lcd.setTextDatum(BR_DATUM);
   lcd.drawString(ageText(tile), area.x + area.w - 7, area.y + area.h - 7);
 }
 
 void drawNetworkBanner() {
   if (MOCK_MODE || wifiOnline || !tileCount) return;
-  uint16_t color = lcd.color565(55, 25, 25);
-  lcd.fillRect(0, SCREEN_H - 16, SCREEN_W, 16, color);
-  lcd.setTextColor(TFT_WHITE, color);
+  lcd.fillRect(0, SCREEN_H - 16, SCREEN_W, 16, TFT_BLACK);
+  lcd.setTextColor(lcd.color565(255, 115, 115), TFT_BLACK);
   lcd.setTextDatum(MC_DATUM);
   lcd.setTextSize(1);
   lcd.drawString("WI-FI OFFLINE", SCREEN_W / 2, SCREEN_H - 8);
@@ -383,15 +858,14 @@ void drawEmptyWakeScreen() {
   for (size_t index = 0; index < quotaCount; ++index) {
     const Quota& quota = quotas[index];
     TileRect area = adaptiveRect(quotaCount, static_cast<int>(index), 34, SCREEN_H - 34);
-    uint16_t background = std::strcmp(quota.source, "claude") == 0 ? lcd.color565(72, 42, 28)
-                                                                   : lcd.color565(20, 52, 68);
-    lcd.fillRect(area.x, area.y, area.w, area.h, background);
-    lcd.drawRect(area.x, area.y, area.w, area.h, TFT_DARKGREY);
+    uint16_t accent = providerColor(quota.source);
+    lcd.fillRect(area.x, area.y, area.w, area.h, TFT_BLACK);
     bool tall = area.h > 150;
-    lcd.setTextColor(TFT_WHITE, background);
+    lcd.setTextColor(accent, TFT_BLACK);
     lcd.setTextDatum(TL_DATUM);
     lcd.setTextSize(tall ? 2 : 1);
     lcd.drawString(subscriptionName(quota.source), area.x + 7, area.y + 6);
+    lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
     lcd.setTextSize(1);
     lcd.drawString(String("updated ") + ageText(quota.updated) + " ago", area.x + 7,
                    area.y + (tall ? 27 : 18));
@@ -402,6 +876,7 @@ void drawEmptyWakeScreen() {
       const QuotaWindow& window = quota.windows[windowIndex];
       int rowY = area.y + headerHeight + rowHeight * windowIndex;
       bool roomy = rowHeight >= 34;
+      lcd.setTextColor(TFT_WHITE, TFT_BLACK);
       lcd.setTextSize(roomy ? 2 : 1);
       lcd.setTextDatum(TL_DATUM);
       String label = *window.label ? window.label : windowLabel(window.minutes);
@@ -414,7 +889,7 @@ void drawEmptyWakeScreen() {
       lcd.fillRect(area.x + 7, trackY, trackWidth, trackHeight, lcd.color565(28, 32, 35));
       lcd.fillRect(area.x + 7, trackY, trackWidth * window.used / 100, trackHeight,
                    quotaColor(window.used));
-      lcd.drawRect(area.x + 7, trackY, trackWidth, trackHeight, TFT_LIGHTGREY);
+      lcd.drawRect(area.x + 7, trackY, trackWidth, trackHeight, TFT_DARKGREY);
     }
   }
 }
@@ -428,12 +903,13 @@ void updateBacklight() {
 }
 
 void render() {
+  // Free old layout buffers before a surviving tile grows into their space.
+  releaseUnusedFaceSprites(tileCount);
   lcd.startWrite();
   if (detailTile >= 0 && detailTile < static_cast<int>(tileCount)) {
     const Tile& tile = tiles[detailTile];
-    uint16_t background = stateColor(tile);
-    lcd.fillScreen(background);
-    lcd.setTextColor(TFT_WHITE, background);
+    lcd.fillScreen(TFT_BLACK);
+    lcd.setTextColor(TFT_WHITE, TFT_BLACK);
     lcd.setTextDatum(TC_DATUM);
     lcd.setTextSize(1);
     String source = tile.source;
@@ -441,19 +917,20 @@ void render() {
     lcd.drawString(source + "  " + clipped(tile.id, 16), SCREEN_W / 2, 10);
     lcd.setTextSize(3);
     lcd.drawString(clipped(tile.project, 18), SCREEN_W / 2, 28);
-    drawFace(SCREEN_W / 2, 108, 34, tile);
+    drawAsciiFace({5, 52, SCREEN_W - 10, 104}, tile, detailTile);
     lcd.setTextSize(2);
-    String state = tile.state;
+    String state = tile.leaving ? "bye bye" : tile.state;
     state.toUpperCase();
     if (tile.acknowledged) state += " ACK";
-    lcd.drawString(state, SCREEN_W / 2, 153);
+    lcd.drawString(state, SCREEN_W / 2, 160);
     lcd.setTextSize(1);
-    lcd.drawString(String("updated ") + ageText(tile) + " ago", SCREEN_W / 2, 174);
+    lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    lcd.drawString(String("updated ") + ageText(tile) + " ago", SCREEN_W / 2, 181);
     lcd.drawString(std::strcmp(tile.state, "attention") == 0 && !tile.acknowledged
                        ? "hold to acknowledge - tap to return"
                        : "tap to return",
-                   SCREEN_W / 2, 188);
-    drawQuotaBars({0, 0, SCREEN_W, SCREEN_H}, findQuota(tile.source), background, SCREEN_H - 5);
+                   SCREEN_W / 2, 194);
+    drawQuotaBars({0, 0, SCREEN_W, SCREEN_H}, findQuota(tile.source), SCREEN_H - 5);
   } else {
     detailTile = -1;
     if (emptyWakeActive && !tileCount) {
@@ -467,6 +944,22 @@ void render() {
   lcd.endWrite();
   updateBacklight();
   lastPaint = millis();
+  lastFacePaint = millis();
+}
+
+void drawAnimatedFaces() {
+  if (!tileCount) return;
+  lcd.startWrite();
+  if (detailTile >= 0 && detailTile < static_cast<int>(tileCount)) {
+    drawAsciiFace({5, 52, SCREEN_W - 10, 104}, tiles[detailTile], detailTile);
+  } else {
+    for (size_t index = 0; index < tileCount; ++index) {
+      TileRect area = tileRect(index);
+      drawAsciiFace(tileFaceRect(area, findQuota(tiles[index].source)), tiles[index], index);
+    }
+  }
+  lcd.endWrite();
+  lastFacePaint = millis();
 }
 
 void drawAges() {
@@ -477,19 +970,17 @@ void drawAges() {
   lcd.startWrite();
   if (detailTile >= 0 && detailTile < static_cast<int>(tileCount)) {
     const Tile& tile = tiles[detailTile];
-    uint16_t background = stateColor(tile);
-    lcd.fillRect(55, 169, 210, 15, background);
-    lcd.setTextColor(TFT_WHITE, background);
+    lcd.fillRect(55, 176, 210, 15, TFT_BLACK);
+    lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
     lcd.setTextDatum(TC_DATUM);
     lcd.setTextSize(1);
-    lcd.drawString(String("updated ") + ageText(tile) + " ago", SCREEN_W / 2, 174);
+    lcd.drawString(String("updated ") + ageText(tile) + " ago", SCREEN_W / 2, 181);
   } else {
     for (size_t index = 0; index < tileCount; ++index) {
       TileRect area = tileRect(index);
       if (!wifiOnline && area.y + area.h > SCREEN_H - 16) continue;
-      uint16_t background = stateColor(tiles[index]);
-      lcd.fillRect(area.x + area.w - 39, area.y + area.h - 17, 34, 14, background);
-      lcd.setTextColor(TFT_WHITE, background);
+      lcd.fillRect(area.x + area.w - 39, area.y + area.h - 17, 34, 14, TFT_BLACK);
+      lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
       lcd.setTextDatum(BR_DATUM);
       lcd.setTextSize(1);
       lcd.drawString(ageText(tiles[index]), area.x + area.w - 7, area.y + area.h - 7);
@@ -600,7 +1091,7 @@ int findTile(const char* source, const char* id) {
   return -1;
 }
 
-bool removeTile(const char* source, const char* id) {
+bool eraseTile(const char* source, const char* id) {
   int existing = findTile(source, id);
   if (existing < 0) return false;
   char detailSource[9]{};
@@ -613,6 +1104,14 @@ bool removeTile(const char* source, const char* id) {
   tiles[--tileCount] = Tile{};
   if (!tileCount) emptyWakeActive = false;
   detailTile = *detailId ? findTile(detailSource, detailId) : -1;
+  pressedTile = -1;
+  return true;
+}
+
+bool beginTileRemoval(const char* source, const char* id) {
+  int existing = findTile(source, id);
+  if (existing < 0) return false;
+  if (!tiles[existing].leaving) tiles[existing].leaving = millis();
   pressedTile = -1;
   return true;
 }
@@ -630,6 +1129,7 @@ void updateTile(const char* source, const char* id, const char* project, const c
   bool acknowledged = existing >= 0 && tiles[existing].acknowledged &&
                       std::strcmp(tiles[existing].state, "attention") == 0 &&
                       std::strcmp(state, "attention") == 0;
+  uint32_t appeared = existing >= 0 && tiles[existing].appeared ? tiles[existing].appeared : millis();
   if (existing >= 0) {
     for (size_t index = existing; index + 1 < tileCount; ++index) tiles[index] = tiles[index + 1];
     --tileCount;
@@ -644,6 +1144,7 @@ void updateTile(const char* source, const char* id, const char* project, const c
   copyText(tile.project, sizeof(tile.project), project);
   copyText(tile.state, sizeof(tile.state), state);
   tile.updated = millis();
+  tile.appeared = appeared;
   tile.acknowledged = acknowledged;
 
   detailTile = *detailId ? findTile(detailSource, detailId) : -1;
@@ -670,7 +1171,7 @@ bool acceptEvent(const String& body) {
   uint32_t updated = root["updated"] | 0UL;
   if (removing) {
     if (hasState || !validText(id, 64) || !updated) return false;
-    bool removed = removeTile(source, id);
+    bool removed = beginTileRemoval(source, id);
     Serial.printf("remove %s %.12s%s\n", source, id, removed ? "" : " (not present)");
     if (removed) render();
     return true;
@@ -742,7 +1243,7 @@ void serviceEvents() {
     }
   }
   if (!eventClient) return;
-  int budget = 256;
+  int budget = MAX_HTTP_BYTES;
   while (budget-- > 0 && eventClient.available()) {
     if (requestBuffer.length() >= MAX_HTTP_BYTES) {
       sendResponse(413, "Payload Too Large");
@@ -833,10 +1334,12 @@ void serviceWifi() {
 
 void removeExpiredTiles() {
   bool changed = false;
-  for (size_t index = 0; index < tileCount;) {
-    uint32_t retention = std::strcmp(tiles[index].state, "done") == 0 ? DONE_VISIBLE_MS : STALE_AFTER_MS;
+  for (size_t index = 0; index < tileCount; ++index) {
+    if (tiles[index].leaving) continue;
+    bool shortLived = std::strcmp(tiles[index].state, "done") == 0 ||
+                      std::strcmp(tiles[index].state, "idle") == 0;
+    uint32_t retention = shortLived ? DONE_VISIBLE_MS : STALE_AFTER_MS;
     if (millis() - tiles[index].updated < retention) {
-      ++index;
       continue;
     }
     char source[9]{};
@@ -844,13 +1347,34 @@ void removeExpiredTiles() {
     copyText(source, sizeof(source), tiles[index].source);
     copyText(id, sizeof(id), tiles[index].id);
     Serial.printf("expire %s %.12s %s\n", source, id, tiles[index].state);
-    changed |= removeTile(source, id);
+    changed |= beginTileRemoval(source, id);
+  }
+  if (changed) render();
+}
+
+void finishTileRemovals() {
+  bool changed = false;
+  for (size_t index = 0; index < tileCount;) {
+    if (!tiles[index].leaving || millis() - tiles[index].leaving < TILE_TRANSITION_MS) {
+      ++index;
+      continue;
+    }
+    char source[9]{};
+    char id[65]{};
+    copyText(source, sizeof(source), tiles[index].source);
+    copyText(id, sizeof(id), tiles[index].id);
+    if (eraseTile(source, id)) {
+      changed = true;
+    } else {
+      ++index;
+    }
   }
   if (changed) render();
 }
 
 int tileAt(int32_t x, int32_t y) {
   for (size_t index = 0; index < tileCount; ++index) {
+    if (tiles[index].leaving) continue;
     TileRect area = tileRect(index);
     if (x >= area.x && x < area.x + area.w && y >= area.y && y < area.y + area.h)
       return static_cast<int>(index);
@@ -883,9 +1407,12 @@ void handleTouch() {
     touchWasDown = true;
     longPressFired = false;
     touchStarted = now;
-    pressedTile = detailTile >= 0 ? detailTile : tileAt(x, y);
+    pressedTile = detailTile >= 0 && detailTile < static_cast<int>(tileCount) && !tiles[detailTile].leaving
+                      ? detailTile
+                      : tileAt(x, y);
   } else if (down && touchWasDown && !longPressFired && now - touchStarted >= TOUCH_LONG_PRESS_MS &&
-             pressedTile >= 0 && std::strcmp(tiles[pressedTile].state, "attention") == 0) {
+             pressedTile >= 0 && !tiles[pressedTile].leaving &&
+             std::strcmp(tiles[pressedTile].state, "attention") == 0) {
     tiles[pressedTile].acknowledged = true;
     longPressFired = true;
     Serial.print("acknowledged locally: ");
@@ -907,6 +1434,7 @@ void setMockTile(int index, const char* id, const char* source, const char* proj
   copyText(tiles[index].project, sizeof(tiles[index].project), project);
   copyText(tiles[index].state, sizeof(tiles[index].state), state);
   tiles[index].updated = millis() - age * 1000UL;
+  tiles[index].appeared = millis() - 1000;
 }
 
 void loadMockData() {
@@ -988,6 +1516,7 @@ void loop() {
     serviceEvents();
   }
 
+  finishTileRemovals();
   uint32_t now = millis();
   if (emptyWakeActive && !tileCount && now - emptyWakeStarted >= SLEEP_WAKE_MS) {
     emptyWakeActive = false;
@@ -997,6 +1526,7 @@ void loop() {
     lastStaleCheck = now;
     removeExpiredTiles();
   }
+  if (tileCount && now - lastFacePaint >= FACE_FRAME_MS) drawAnimatedFaces();
   if (now - lastPaint >= 1000) drawAges();
   delay(5);
 }

@@ -28,7 +28,7 @@
 #define TOUCH_DEBUG false
 
 #define TOUCH_LONG_PRESS_MS 800
-// Keep completed turns visible briefly; Codex may defer SessionEnd after /quit.
+// Keep completed and idle turns visible briefly; Codex may defer SessionEnd after /quit.
 #define DONE_VISIBLE_SECONDS 15
 // Sessions that disappear without SessionEnd are removed after this many quiet minutes.
 #define SESSION_STALE_MINUTES 30
